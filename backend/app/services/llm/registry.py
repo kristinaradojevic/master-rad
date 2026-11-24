@@ -87,9 +87,9 @@ _REGISTRY: dict[str, dict] = {
 _local_mlx_base_url = os.getenv("LOCAL_MLX_BASE_URL")
 _local_mlx_model = os.getenv("LOCAL_MLX_MODEL", "ml/data/finetune/fused_model")
 if _local_mlx_base_url:
-    _REGISTRY["local-finetuned-qwen"] = {
+    _REGISTRY["local-finetuned-gemma"] = {
         "provider": "local-mlx",
-        "label": "Qwen 2.5 7B (fine-tuned, local)",
+        "label": "Gemma 3 12B (fine-tuned, local)",
         "factory": lambda: LocalMLXProvider(_local_mlx_model, base_url=_local_mlx_base_url),
         "env_key": "LOCAL_MLX_BASE_URL",
     }

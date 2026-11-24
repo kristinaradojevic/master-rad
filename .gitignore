@@ -36,8 +36,11 @@ ml/data/extracted/*
 ml/data/fewshot/*
 ml/data/embeddings.json
 ml/data/split.json
+ml/data/defendant_counts.json
 ml/data/structured/*
 ml/data/finetune/*
+ml/data/finetune_*/
+*.safetensors
 !ml/data/**/.gitkeep
 
 # Experiment outputs

@@ -3,10 +3,10 @@
 section). Runs entirely on this Mac's GPU via Apple's MLX framework;
 requires Apple Silicon and the extra dependency in ml/requirements.txt.
 
-Base model: mlx-community/Qwen2.5-7B-Instruct-4bit — an open-weight,
+Base model: mlx-community/gemma-3-12b-it-qat-4bit — an open-weight,
 already MLX-quantized instruct model, so it works with the app's existing
 chat-style prompts (backend/app/services/prompt.py) unchanged. Downloaded
-automatically from Hugging Face on first run (~4-5 GB).
+automatically from Hugging Face on first run (~8 GB). Switched from Qwen2.5-7B after three runs gave unusable Serbian (see ml/evaluation/results/finetune_qwen7b_run3.md).
 
 Trains on ml/data/finetune/train.jsonl / valid.jsonl (built by
 prepare_finetune_data.py — already in the exact {"messages": [...]} format
@@ -26,10 +26,17 @@ machine's memory (M-series, 24GB unified memory):
   crashes with an out-of-memory error, drop this further (e.g. to 2048)
   and rerun prepare_finetune_data.py + this script.
 - batch_size=1 avoids wasting memory padding very unevenly-sized examples.
-- iters=1500 is roughly 3 epochs over the ~490 chunked examples (490*3),
-  for the final model used in the thesis comparison — a quick 500-iter
-  pass confirmed training runs cleanly on the chunked data first. Expect
-  several hours; run overnight or otherwise somewhere the Mac won't sleep.
+- iters=1250 is roughly 3 epochs over the ~413 chunked training examples (Gemma tokenizes Cyrillic more compactly, so fewer chunks than with Qwen).
+- lora_rank=8 (mlx_lm's own default), set via the generated YAML config
+  below — rank isn't exposed as its own CLI flag, only through --config.
+  History: a first run at rank 8 (1500 iters) and a second at rank 16
+  (2000 iters) both produced unfaithful, incoherent output, and rank 16
+  was worse (overfitting to memorized fragments). Both were trained on
+  data that was itself flawed (missing defense attorney, wrong case
+  numbers, thin defendant details, multi-defendant verdicts, Latin text
+  inside a Cyrillic prompt). This run reuses rank 8 on the cleaned data
+  to separate "bad data" from "weak base model" as the cause. Expect
+  several hours; run overnight or somewhere the Mac won't sleep.
 
 Usage:
     python ml/finetune/train_lora.py
@@ -41,20 +48,24 @@ import sys
 import time
 from pathlib import Path
 
+import yaml
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DATA_DIR = REPO_ROOT / "ml" / "data" / "finetune"
 ADAPTER_DIR = DATA_DIR / "adapters"
 FUSED_DIR = DATA_DIR / "fused_model"
 RUN_RECORD = DATA_DIR / "lora_run.json"
+LORA_CONFIG_FILE = DATA_DIR / "lora_config.yaml"
 
-BASE_MODEL = "mlx-community/Qwen2.5-7B-Instruct-4bit"
+BASE_MODEL = "mlx-community/gemma-3-12b-it-qat-4bit"
 
 HYPERPARAMS = {
     "fine_tune_type": "lora",
-    "num_layers": 16,
+    "num_layers": 8,
     "batch_size": 1,
-    "iters": 1500,
+    "iters": 1250,
     "max_seq_length": 4096,
+    "lora_rank": 8,
 }
 
 
@@ -80,12 +91,26 @@ def main():
             "(Apple Silicon only.)"
         )
 
+    # lora_rank isn't its own CLI flag — only settable via --config YAML
+    # (see module docstring). The config's lora_parameters *replaces* the
+    # whole dict rather than merging keys, so dropout/scale have to be
+    # spelled out here too (mlx_lm's own defaults) or training crashes with
+    # a KeyError partway through startup — caught by a smoke test before
+    # committing to a multi-hour run.
+    LORA_CONFIG_FILE.write_text(
+        yaml.safe_dump(
+            {"lora_parameters": {"rank": HYPERPARAMS["lora_rank"], "dropout": 0.0, "scale": 20.0}}
+        ),
+        encoding="utf-8",
+    )
+
     lora_cmd = [
         _mlx_bin("mlx_lm.lora"),
         "--model", BASE_MODEL,
         "--train",
         "--data", str(DATA_DIR),
         "--adapter-path", str(ADAPTER_DIR),
+        "--config", str(LORA_CONFIG_FILE),
         "--fine-tune-type", HYPERPARAMS["fine_tune_type"],
         "--num-layers", str(HYPERPARAMS["num_layers"]),
         "--batch-size", str(HYPERPARAMS["batch_size"]),
@@ -99,6 +124,13 @@ def main():
     start = time.time()
     subprocess.run(lora_cmd, check=True)
     train_seconds = round(time.time() - start)
+
+    # mlx_lm.fuse resolves the base model with local_files_only=True and
+    # fails on a cache missing README/.gitattributes (happened on both the
+    # Qwen and Gemma runs), after hours of training. Complete the snapshot first.
+    from huggingface_hub import snapshot_download
+
+    snapshot_download(BASE_MODEL)
 
     fuse_cmd = [
         _mlx_bin("mlx_lm.fuse"),

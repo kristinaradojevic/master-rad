@@ -73,7 +73,7 @@ cd "master-rad/backend" && source .venv/bin/activate && uvicorn app.main:app --r
 cd "master-rad/frontend" && npm run dev
 ```
 
-Zatim otvori http://localhost:3000 — "Qwen 2.5 7B (fine-tuned, local)" je
+Zatim otvori http://localhost:3000 — "Gemma 3 12B (fine-tuned, local)" je
 odmah dostupan u listi modela.
 
 ## Structure
@@ -131,7 +131,7 @@ is missing from `.env` are hidden automatically.
 
 OpenAI shut down self-serve fine-tuning in 2026, so this trains locally
 instead: LoRA fine-tuning of an open-weight model
-(`mlx-community/Qwen2.5-7B-Instruct-4bit`) using Apple's MLX framework on
+(`mlx-community/gemma-3-12b-it-qat-4bit`) using Apple's MLX framework on
 the fine-tuning half of the corpus (`split_corpus.py`'s `finetune` list).
 **Requires Apple Silicon** — MLX uses the Mac's GPU directly, there's no
 cloud/CUDA path here.
@@ -173,7 +173,7 @@ backend/.venv/bin/mlx_lm.server --model ml/data/finetune/fused_model --port 8081
 LOCAL_MLX_BASE_URL=http://localhost:8081/v1
 ```
 
-It then appears in `/api/models` as "Qwen 2.5 7B (fine-tuned, local)" like
+It then appears in `/api/models` as "Gemma 3 12B (fine-tuned, local)" like
 any other model, selectable from the frontend the same way as the RAG
 toggle — no code changes needed, since `mlx_lm.server` speaks the same
 OpenAI chat-completions protocol the app already uses.

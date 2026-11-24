@@ -20,6 +20,13 @@ class VerdictInput(BaseModel):
         ..., pattern=r"^\d{13}$", description="JMBG okrivljenog (13 cifara)"
     )
     defendant_residence: str = Field(..., description="Prebivalište okrivljenog")
+    defense_attorney_name: str = Field(
+        default="",
+        description=(
+            "Ime i prezime branioca (advokata) okrivljenog, ili prazan string ako se "
+            "okrivljeni brani sam"
+        ),
+    )
     defendant_additional_info: str = Field(
         default="",
         description=(
@@ -33,7 +40,7 @@ class VerdictInput(BaseModel):
     charge_description: str = Field(..., description="Činjenični opis dela iz optužnog akta")
     established_facts: str = Field(..., description="Utvrđeno činjenično stanje i ocena dokaza")
     decision_type: str = Field(
-        ..., description="Vrsta odluke: 'osuđujuća', 'oslobađajuća' ili 'odbijajuća'"
+        ..., description="Vrsta odluke: 'осуђујућа', 'ослобађајућа' ili 'одбијајућа'"
     )
     sentence: str = Field(
         ..., description="Izrečena kazna/mera, ili obrazloženje oslobađanja/odbijanja"

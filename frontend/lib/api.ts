@@ -9,6 +9,7 @@ export interface VerdictInput {
   defendant_name: string;
   defendant_jmbg: string;
   defendant_residence: string;
+  defense_attorney_name: string;
   defendant_additional_info: string;
   criminal_offense: string;
   charge_description: string;

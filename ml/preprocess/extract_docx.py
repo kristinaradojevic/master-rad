@@ -10,14 +10,53 @@ import subprocess
 from pathlib import Path
 
 from docx import Document
+from docx.document import Document as _DocumentObj
+from docx.oxml.ns import qn
+from docx.table import Table
+from docx.text.paragraph import Paragraph
 
 RAW_DIR = Path(__file__).resolve().parent.parent / "data" / "raw"
 OUT_DIR = Path(__file__).resolve().parent.parent / "data" / "extracted"
 
 
+def _iter_block_items(parent):
+    """Yield paragraphs and tables in true document order.
+
+    doc.paragraphs alone skips anything inside a table — and several real
+    verdicts here put the case number, court name and date in a one-column
+    letterhead table rather than a plain paragraph, so that number never
+    made it into the extracted text at all (confirmed on one example: the
+    only case number in the plain-paragraph text was the prosecutor's KT
+    reference, never the court's own number from the table)."""
+    parent_elm = parent.element.body if isinstance(parent, _DocumentObj) else parent._tc
+    for child in parent_elm.iterchildren():
+        if child.tag == qn("w:p"):
+            yield Paragraph(child, parent)
+        elif child.tag == qn("w:tbl"):
+            yield Table(child, parent)
+
+
+def _table_text(table: Table) -> str:
+    lines = []
+    for row in table.rows:
+        # A merged cell repeats the same text across every column it
+        # spans — collapse consecutive duplicates so it isn't repeated.
+        cells = [c.text.strip() for c in row.cells]
+        deduped = [c for i, c in enumerate(cells) if c and (i == 0 or c != cells[i - 1])]
+        if deduped:
+            lines.append(" ".join(deduped))
+    return "\n".join(lines)
+
+
 def extract_text(path: Path) -> str:
     doc = Document(path)
-    return "\n".join(p.text for p in doc.paragraphs)
+    parts = []
+    for block in _iter_block_items(doc):
+        if isinstance(block, Paragraph):
+            parts.append(block.text)
+        else:
+            parts.append(_table_text(block))
+    return "\n".join(parts)
 
 
 def extract_legacy_doc(path: Path, out_path: Path) -> None:

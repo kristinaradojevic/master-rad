@@ -15,7 +15,7 @@ document, just across several examples instead of one. Chunks after the
 first include a short tail of the previously-written text as context, so
 the model learns to continue coherently rather than restart.
 
-Chunk sizes are computed with Qwen2.5's own tokenizer and its real chat
+Chunk sizes are computed with Gemma 3's own tokenizer and its real chat
 template (via transformers.AutoTokenizer, pulled in by ml/requirements.txt)
 rather than estimated with a different model's tokenizer (an earlier
 version used tiktoken as a stand-in, which still let a handful of chunks
@@ -45,6 +45,7 @@ Usage:
 
 import json
 import random
+import re
 import sys
 from pathlib import Path
 
@@ -70,7 +71,7 @@ SEED = 42
 
 # Must match train_lora.py's BASE_MODEL — only the tokenizer config gets
 # downloaded here (a few MB), not the full model weights.
-BASE_MODEL = "mlx-community/Qwen2.5-7B-Instruct-4bit"
+BASE_MODEL = "mlx-community/gemma-3-12b-it-qat-4bit"
 
 # mlx_lm.lora trains at max_seq_length=4096 (see train_lora.py). Leaving a
 # small margin below that absorbs rounding at chunk boundaries (decoding
@@ -87,10 +88,29 @@ CONTEXT_OVERLAP_TOKENS = 500
 TOKENIZER = AutoTokenizer.from_pretrained(BASE_MODEL)
 
 
+def _clean_verdict(text: str) -> str:
+    """Fix systematic noise in the source verdicts so the model doesn't
+    learn it as signal: Word field codes left over from docx extraction
+    ("PAGE PAGE 7"), and the legal-remedy notice of basic-court verdicts —
+    the corpus is mostly "8 дана, Вишем суду" but a handful say
+    "15 дана" and/or "Апелационом суду" (source typos), which taught the
+    model to pick one at random. Basic-court verdicts are normalized to the
+    majority rule; "приговор" notices (a different remedy) are left alone."""
+    text = re.sub(r"[ \t]*\bPAGE\b(?:[ \t]+PAGE\b)?(?:[ \t]+\d+)?", "", text)
+    is_basic_court = re.search(r"ОСНОВНИ\s+СУД", text[:1500], re.I) is not None
+    marker = re.search(r"ПОУК[АЕ]\s+О\s+ПРАВНОМ\s+ЛЕКУ", text, re.I)
+    if is_basic_court and marker and "приговор" not in text[marker.start():].lower():
+        head, tail = text[: marker.start()], text[marker.start():]
+        tail = re.sub(r"15\s*\(\s*петнаест\s*\)", "8 (осам)", tail)
+        tail = re.sub(r"Апел[еа]ционом\s+суду", "Вишем суду", tail)
+        text = head + tail
+    return text
+
+
 def _chat_template_tokens(system_prompt: str, user_prompt: str) -> int:
     """Exact token count for everything except the assistant's own content
     — the real system/user text plus whatever role markers and separators
-    Qwen's chat template adds around them."""
+    Gemma's chat template adds around them."""
     messages = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt},
@@ -115,7 +135,7 @@ def _build_examples(name: str) -> list[dict]:
     # ruling), and the raw extracted value should still make it into training
     # data rather than be dropped over a field that hasn't caused any errors.
     verdict_input = VerdictInput.model_construct(**fields)
-    verdict_text = (EXTRACTED_DIR / name).read_text(encoding="utf-8")
+    verdict_text = _clean_verdict((EXTRACTED_DIR / name).read_text(encoding="utf-8"))
     base_user_prompt = build_user_prompt(verdict_input, use_rag=False, num_examples=0)
 
     verdict_tokens = TOKENIZER.encode(verdict_text)
@@ -131,6 +151,20 @@ def _build_examples(name: str) -> list[dict]:
             user_prompt = base_user_prompt + CONTINUATION_TEMPLATE.format(tail=tail_text)
 
         overhead = _chat_template_tokens(SYSTEM_PROMPT, user_prompt)
+        if overhead >= HARD_CAP_TOKENS:
+            # The prompt alone (system + user, incl. a rich
+            # defendant_additional_info and, for continuation chunks, the
+            # growing tail context) already doesn't fit — no assistant
+            # content, however small, can close that gap. Without this
+            # check the chunk collapses to empty every iteration, `pos`
+            # never advances, and this loops forever (confirmed: one real
+            # verdict here hung for minutes before this was added). Bail
+            # loudly instead — main()'s per-file try/except turns this into
+            # a clean skip.
+            raise ValueError(
+                f"prompt alone is {overhead} tokens, >= the {HARD_CAP_TOKENS} token budget "
+                "(nothing left for any assistant content) — this verdict can't be chunked"
+            )
         budget = max(200, HARD_CAP_TOKENS - overhead)
 
         chunk_tokens = verdict_tokens[pos : pos + budget]

@@ -53,7 +53,12 @@ _MAX_ROUNDS = 6
 # launch flags so it's visible/tunable in one place close to the problem.
 _TEMPERATURE = 0.3
 _TOP_P = 0.9
-_REPETITION_PENALTY = 1.3
+# Re-tuned for the Gemma 3 12B model: the 1.3 used earlier for Qwen (which
+# looped) made Gemma misspell names it copies from the input (tested:
+# "Марковић" -> "Мариковић" 5x, 0 correct) and skip the closing section.
+# 1.0 and 1.1 both kept names intact and finished with the legal-remedy
+# notice; 1.1 keeps a little protection against loops.
+_REPETITION_PENALTY = 1.1
 _REPETITION_CONTEXT_SIZE = 64
 
 # A real verdict always ends with this mandatory closing section (see

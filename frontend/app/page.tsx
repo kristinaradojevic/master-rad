@@ -18,6 +18,7 @@ const EMPTY_INPUT: VerdictInput = {
   defendant_name: "",
   defendant_jmbg: "",
   defendant_residence: "",
+  defense_attorney_name: "",
   defendant_additional_info: "",
   criminal_offense: "",
   charge_description: "",
@@ -35,10 +36,13 @@ type FieldDef = {
   options?: { value: string; label: string }[];
 };
 
+// `value` is the literal wire value matched against the backend schema and
+// the fine-tuning data's decision_type enum — now Cyrillic everywhere too,
+// so a generated prompt never mixes "Врста одлуке:" with a Latin value.
 const DECISION_TYPES = [
-  { value: "osuđujuća", label: "Osuđujuća" },
-  { value: "oslobađajuća", label: "Oslobađajuća" },
-  { value: "odbijajuća", label: "Odbijajuća" },
+  { value: "осуђујућа", label: "Осуђујућа" },
+  { value: "ослобађајућа", label: "Ослобађајућа" },
+  { value: "одбијајућа", label: "Одбијајућа" },
 ];
 
 // Fields grouped by meaning and rendered as cards — extend a group here
@@ -47,43 +51,48 @@ const DECISION_TYPES = [
 // with a fixed format.
 const SECTIONS: { title: string; fields: FieldDef[] }[] = [
   {
-    title: "Sud i predmet",
+    title: "Суд и предмет",
     fields: [
-      { key: "court_name", label: "Naziv suda", type: "text" },
-      { key: "case_number", label: "Broj predmeta", type: "text" },
-      { key: "judge_name", label: "Sudija", type: "text" },
-      { key: "court_reporter_name", label: "Zapisničar", type: "text" },
-      { key: "verdict_date", label: "Datum donošenja presude", type: "date" },
+      { key: "court_name", label: "Назив суда", type: "text" },
+      { key: "case_number", label: "Број предмета", type: "text" },
+      { key: "judge_name", label: "Судија", type: "text" },
+      { key: "court_reporter_name", label: "Записничар", type: "text" },
+      { key: "verdict_date", label: "Датум доношења пресуде", type: "date" },
     ],
   },
   {
-    title: "Okrivljeni",
+    title: "Окривљени",
     fields: [
-      { key: "defendant_name", label: "Okrivljeni", type: "text" },
+      { key: "defendant_name", label: "Окривљени", type: "text" },
       {
         key: "defendant_jmbg",
-        label: "JMBG okrivljenog",
+        label: "ЈМБГ окривљеног",
         type: "text",
         pattern: /^\d{13}$/,
-        errorMessage: "JMBG mora imati tačno 13 cifara",
+        errorMessage: "ЈМБГ мора имати тачно 13 цифара",
       },
-      { key: "defendant_residence", label: "Prebivalište okrivljenog", type: "text" },
+      { key: "defendant_residence", label: "Пребивалиште окривљеног", type: "text" },
+      {
+        key: "defense_attorney_name",
+        label: "Бранилац (адвокат) — остави празно ако се окривљени брани сам",
+        type: "text",
+      },
       {
         key: "defendant_additional_info",
         label:
-          "Dodatni lični podaci (zanimanje, mesto rođenja, porodično stanje, ranija osuđivanost...)",
+          "Додатни лични подаци (занимање, место рођења, породично стање, ранија осуђиваност...)",
         type: "textarea",
       },
     ],
   },
   {
-    title: "Krivično delo i odluka",
+    title: "Кривично дело и одлука",
     fields: [
-      { key: "criminal_offense", label: "Krivično delo", type: "text" },
-      { key: "decision_type", label: "Vrsta odluke", type: "select", options: DECISION_TYPES },
-      { key: "charge_description", label: "Opis dela iz optužnog akta", type: "textarea" },
-      { key: "established_facts", label: "Utvrđeno činjenično stanje", type: "textarea" },
-      { key: "sentence", label: "Kazna/mera ili obrazloženje odluke", type: "textarea" },
+      { key: "criminal_offense", label: "Кривично дело", type: "text" },
+      { key: "decision_type", label: "Врста одлуке", type: "select", options: DECISION_TYPES },
+      { key: "charge_description", label: "Опис дела из оптужног акта", type: "textarea" },
+      { key: "established_facts", label: "Утврђено чињенично стање", type: "textarea" },
+      { key: "sentence", label: "Казна/мера или образложење одлуке", type: "textarea" },
     ],
   },
 ];
@@ -93,7 +102,7 @@ function fieldError(
   value: string
 ): string | null {
   if (field.pattern && value && !field.pattern.test(value)) {
-    return field.errorMessage ?? "Neispravan format";
+    return field.errorMessage ?? "Неисправан формат";
   }
   return null;
 }
@@ -131,7 +140,7 @@ function FormField({
         />
       ) : field.type === "select" ? (
         <select className={className} value={value} onChange={(e) => onChange(e.target.value)}>
-          <option value="">Izaberite...</option>
+          <option value="">Изаберите...</option>
           {field.options?.map((o) => (
             <option key={o.value} value={o.value}>
               {o.label}
@@ -146,6 +155,11 @@ function FormField({
   );
 }
 
+// Dev convenience: remembers the last-entered form values in this browser
+// (nothing is sent anywhere) so repeated manual retesting during
+// development doesn't mean retyping the whole form every time.
+const DRAFT_STORAGE_KEY = "generator-presuda-draft";
+
 export default function Home() {
   const [input, setInput] = useState<VerdictInput>(EMPTY_INPUT);
   const [models, setModels] = useState<ModelInfo[]>([]);
@@ -156,6 +170,26 @@ export default function Home() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Restore the last draft once on mount. Merged over EMPTY_INPUT so a
+  // field added later (not present in an old saved draft) still gets a
+  // sensible default instead of `undefined`.
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(DRAFT_STORAGE_KEY);
+      if (saved) setInput({ ...EMPTY_INPUT, ...JSON.parse(saved) });
+    } catch {
+      // Private browsing / blocked storage — just start from EMPTY_INPUT.
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(input));
+    } catch {
+      // Storage full/blocked — not worth surfacing an error for a draft.
+    }
+  }, [input]);
+
   useEffect(() => {
     fetchModels()
       .then((m) => {
@@ -163,7 +197,7 @@ export default function Home() {
         if (m.length > 0) setModel(m[0].key);
       })
       .catch(() =>
-        setError("Ne mogu da učitam listu modela — da li je backend pokrenut?")
+        setError("Не могу да учитам листу модела — да ли је бекенд покренут?")
       );
   }, []);
 
@@ -180,7 +214,7 @@ export default function Home() {
     try {
       setVerdictText(await generateVerdict(input, model, useRag, numExamples));
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Greška pri generisanju");
+      setError(e instanceof Error ? e.message : "Грешка при генерисању");
     } finally {
       setLoading(false);
     }
@@ -191,13 +225,13 @@ export default function Home() {
     try {
       await downloadPdf(input, verdictText);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Greška pri izradi PDF-a");
+      setError(e instanceof Error ? e.message : "Грешка при изради ПДФ-а");
     }
   };
 
   return (
     <main className="mx-auto max-w-6xl p-8">
-      <h1 className="mb-6 text-2xl font-bold">Generator presuda</h1>
+      <h1 className="mb-6 text-2xl font-bold">Генератор пресуда</h1>
 
       {/* Input form, grouped by meaning */}
       <div className="grid gap-6 md:grid-cols-2 lg:grid-cols-3">
@@ -218,7 +252,7 @@ export default function Home() {
 
       <div className="mt-6 flex flex-wrap items-end gap-4">
         <label className="block">
-          <span className="mb-1 block text-sm font-medium">Model</span>
+          <span className="mb-1 block text-sm font-medium">Модел</span>
           <select
             className="rounded border border-gray-300 px-3 py-2"
             value={model}
@@ -239,12 +273,12 @@ export default function Home() {
             onChange={(e) => setUseRag(e.target.checked)}
           />
           <span className="text-sm font-medium">
-            Koristi RAG (primeri po sličnosti umesto fiksnog seta)
+            Користи RAG (примери по сличности уместо фиксног сета)
           </span>
         </label>
 
         <label className="block">
-          <span className="mb-1 block text-sm font-medium">Broj primera</span>
+          <span className="mb-1 block text-sm font-medium">Број примера</span>
           <input
             type="number"
             min={1}
@@ -261,7 +295,7 @@ export default function Home() {
           onClick={handleGenerate}
           disabled={loading || !model || hasErrors}
         >
-          {loading ? "Generisanje..." : "Generiši presudu"}
+          {loading ? "Генерисање..." : "Генериши пресуду"}
         </button>
       </div>
 
@@ -270,20 +304,20 @@ export default function Home() {
       {/* Result: review, edit, download */}
       <section className="mt-8 space-y-4">
         <h2 className="text-lg font-semibold">
-          Generisana presuda (proverite i izmenite pre preuzimanja)
+          Генерисана пресуда (проверите и измените пре преузимања)
         </h2>
         <textarea
           className="h-[32rem] w-full rounded border border-gray-300 px-3 py-2 font-serif"
           value={verdictText}
           onChange={(e) => setVerdictText(e.target.value)}
-          placeholder="Ovde će se prikazati generisana presuda..."
+          placeholder="Овде ће се приказати генерисана пресуда..."
         />
         <button
           className="rounded bg-green-700 px-4 py-2 font-medium text-white disabled:opacity-50"
           onClick={handleDownload}
           disabled={!verdictText}
         >
-          Preuzmi PDF
+          Преузми ПДФ
         </button>
       </section>
     </main>

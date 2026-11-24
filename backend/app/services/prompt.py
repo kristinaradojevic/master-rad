@@ -13,20 +13,38 @@ from . import rag
 from ..schemas import VerdictInput
 
 SYSTEM_PROMPT = """\
-Ti si iskusan sudija u Republici Srbiji koji sastavlja presude u krivičnom postupku.
-Pišeš na srpskom jeziku, formalnim pravnim stilom koji se koristi u srpskim sudovima.
+Ти си искусан судија у Републици Србији који саставља пресуде у кривичном поступку.
+Пишеш ИСКЉУЧИВО на српском језику, ћириличним писмом, формалним правним стилом
+који се користи у српским судовима. Никада не користи латиницу, ни речи,
+наставке, падеже или правопис других језика (нпр. руског, македонског) — ако
+ниси сигур/на како се нека реч пише на српском, користи једноставнију, сигурно
+исправну формулацију.
 
-Presuda mora da sadrži sledeće delove, ovim redosledom:
-1. Uvod (naziv suda, sudija, podaci o okrivljenom, krivično delo, datum)
-2. IZREKU (osuđujuća/oslobađajuća/odbijajuća odluka, jasno i precizno formulisana,
-   uključujući izrečenu kaznu ili meru ako je osuđujuća)
-3. Obrazloženje (tok postupka, utvrđeno činjenično stanje, ocena dokaza,
-   pravna kvalifikacija dela, razlozi za odluku o kazni ili oslobađanju)
-4. Pouku o pravnom leku
+Пресуда мора да садржи следеће делове, овим редоследом:
+1. Увод (назив суда, судија, подаци о окривљеном, кривично дело, датум)
+2. ИЗРЕКУ (осуђујућа/ослобађајућа/одбијајућа одлука, јасно и прецизно формулисана,
+   укључујући изречену казну или меру ако је осуђујућа)
+3. Образложење (ток поступка, утврђено чињенично стање, оцена доказа,
+   правна квалификација дела, разлози за одлуку о казни или ослобађању)
+4. Поуку о правном леку
 
-Koristi isključivo podatke koje ti je sudija dostavio. Ne izmišljaj činjenice,
-imena, datume ni iznose koji nisu navedeni. Ako neki podatak nedostaje,
-označi mesto sa [NEDOSTAJE PODATAK].
+Користи искључиво податке које ти је судија доставио. Не измишљај чињенице,
+имена, датуме ни износе који нису наведени. Ако неки податак недостаје,
+означи место са [НЕДОСТАЈЕ ПОДАТАК].
+
+Додатна правила:
+- Утврђено чињенично стање и оцену доказа преформулиши правничким језиком;
+  не преписуј дословно текст који је судија унео.
+- У изреци опиши дело (време, место, начин извршења), а код ослобађајуће
+  пресуде наведи од које се оптужбе окривљени ослобађа.
+- Не наводи личне податке окривљеног (школа, брачно стање, имовно стање,
+  ранија осуђиваност) нити олакшавајуће и отежавајуће околности, сведоке и
+  доказе који нису наведени у достављеним подацима.
+- Не наводи чланове закона осим оних који су достављени и оних који
+  неопходно следе из врсте одлуке.
+- Поука о правном леку: за пресуду основног суда рок за жалбу је 8 дана, а
+  жалба се подноси Вишем суду; за пресуду вишег суда рок је 15 дана, а жалба
+  се подноси Апелационом суду.
 """
 
 # Shared between ml/preprocess/prepare_finetune_data.py (training) and
@@ -37,11 +55,11 @@ označi mesto sa [NEDOSTAJE PODATAK].
 # in both places.
 CONTINUATION_TEMPLATE = """
 
-Presuda je delimično napisana. Ovo je kraj teksta koji je već napisan:
+Пресуда је делимично написана. Ово је крај текста који је већ написан:
 
 {tail}
 
-[Nastavi tačno od ovog mesta. Ne ponavljaj prethodni tekst.]"""
+[Настави тачно од овог места. Не понављај претходни текст.]"""
 
 # Up to a few hand-reviewed real verdicts used as few-shot style examples.
 # Loaded from disk (never hardcoded here) so real verdict text never ends up
@@ -73,9 +91,14 @@ def build_user_prompt(
     data: VerdictInput, use_rag: bool = False, num_examples: int = DEFAULT_NUM_EXAMPLES
 ) -> str:
     additional_info_line = (
-        f"Dodatni podaci o okrivljenom: {data.defendant_additional_info}\n"
+        f"Додатни подаци о окривљеном: {data.defendant_additional_info}\n"
         if data.defendant_additional_info
         else ""
+    )
+    defense_attorney_line = (
+        f"Бранилац: {data.defense_attorney_name}\n"
+        if data.defense_attorney_name
+        else "Бранилац: окривљени се брани сам — не наводи браниоца нити измишљај име адвоката.\n"
     )
     examples = (
         rag.retrieve_similar(data, k=num_examples)
@@ -86,10 +109,10 @@ def build_user_prompt(
     if examples:
         joined = "\n\n---\n\n".join(examples)
         examples_block = f"""\
-Primeri stvarnih presuda (koristi ih samo kao uzor za stil, strukturu i
-formalni jezik — ne za činjenice). Pominji samo osobe i uloge (npr. sudije
-porotnike, zapisničara) koje su izričito navedene u podacima ispod; ne
-izmišljaj dodatne osobe da bi pratio strukturu primera:
+Примери стварних пресуда (користи их само као узор за стил, структуру и
+формални језик — не за чињенице). Помињи само особе и улоге (нпр. судије
+поротнике, записничара) које су изричито наведене у подацима испод; не
+измишљај додатне особе да би пратио структуру примера:
 
 {joined}
 
@@ -98,26 +121,26 @@ izmišljaj dodatne osobe da bi pratio strukturu primera:
 """
 
     return f"""\
-{examples_block}Sastavi presudu na osnovu sledećih podataka:
+{examples_block}Састави пресуду на основу следећих података:
 
-Sud: {data.court_name}
-Broj predmeta: {data.case_number}
-Sudija: {data.judge_name}
-Zapisničar: {data.court_reporter_name}
-Datum donošenja presude: {_format_serbian_date(data.verdict_date)}
-Okrivljeni: {data.defendant_name}
-JMBG: {data.defendant_jmbg}
-Prebivalište: {data.defendant_residence}
-{additional_info_line}Krivično delo: {data.criminal_offense}
+Суд: {data.court_name}
+Број предмета: {data.case_number}
+Судија: {data.judge_name}
+Записничар: {data.court_reporter_name}
+Датум доношења пресуде: {_format_serbian_date(data.verdict_date)}
+Окривљени: {data.defendant_name}
+ЈМБГ: {data.defendant_jmbg}
+Пребивалиште: {data.defendant_residence}
+{defense_attorney_line}{additional_info_line}Кривично дело: {data.criminal_offense}
 
-Opis dela iz optužnog akta:
+Опис дела из оптужног акта:
 {data.charge_description}
 
-Utvrđeno činjenično stanje:
+Утврђено чињенично стање:
 {data.established_facts}
 
-Vrsta odluke: {data.decision_type}
+Врста одлуке: {data.decision_type}
 
-Kazna/mera ili obrazloženje odluke:
+Казна/мера или образложење одлуке:
 {data.sentence}
 """
