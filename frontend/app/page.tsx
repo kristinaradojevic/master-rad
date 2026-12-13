@@ -5,6 +5,7 @@ import {
   VerdictInput,
   ModelInfo,
   fetchModels,
+  fetchFixedExampleCount,
   generateVerdict,
   downloadPdf,
 } from "@/lib/api";
@@ -25,6 +26,9 @@ const EMPTY_INPUT: VerdictInput = {
   established_facts: "",
   decision_type: "",
   sentence: "",
+  hearing_info: "",
+  appeal_deadline: "",
+  appeal_court: "",
 };
 
 type FieldDef = {
@@ -34,7 +38,19 @@ type FieldDef = {
   pattern?: RegExp;
   errorMessage?: string;
   options?: { value: string; label: string }[];
+  // Every field is mandatory unless marked optional (mirrors backend schemas.py).
+  optional?: boolean;
 };
+
+const APPEAL_DEADLINES = [
+  { value: "8", label: "8 дана (скраћени поступак)" },
+  { value: "15", label: "15 дана" },
+];
+
+const APPEAL_COURTS = [
+  { value: "Виши суд", label: "Виши суд" },
+  { value: "Апелациони суд", label: "Апелациони суд" },
+];
 
 // `value` is the literal wire value matched against the backend schema and
 // the fine-tuning data's decision_type enum — now Cyrillic everywhere too,
@@ -76,11 +92,12 @@ const SECTIONS: { title: string; fields: FieldDef[] }[] = [
         key: "defense_attorney_name",
         label: "Бранилац (адвокат) — остави празно ако се окривљени брани сам",
         type: "text",
+        optional: true,
       },
       {
         key: "defendant_additional_info",
         label:
-          "Додатни лични подаци (занимање, место рођења, породично стање, ранија осуђиваност...)",
+          "Лични подаци (чл. 85 ЗКП): надимак, родитељи и мајчино девојачко презиме, датум и место рођења, држављанство, занимање, породичне прилике, писменост и школа, имовина, ранија осуђиваност, други поступци",
         type: "textarea",
       },
     ],
@@ -90,9 +107,12 @@ const SECTIONS: { title: string; fields: FieldDef[] }[] = [
     fields: [
       { key: "criminal_offense", label: "Кривично дело", type: "text" },
       { key: "decision_type", label: "Врста одлуке", type: "select", options: DECISION_TYPES },
-      { key: "charge_description", label: "Опис дела из оптужног акта", type: "textarea" },
-      { key: "established_facts", label: "Утврђено чињенично стање", type: "textarea" },
-      { key: "sentence", label: "Казна/мера или образложење одлуке", type: "textarea" },
+      { key: "hearing_info", label: "Главни претрес и учесници (датум, да ли је био јаван, тужилац, ко је био присутан, чланови већа и начин гласања)", type: "textarea" },
+      { key: "charge_description", label: "Опис дела из оптужног акта (тужилаштво, врста, број и датум акта, измене)", type: "textarea" },
+      { key: "established_facts", label: "Утврђено чињенично стање (одбрана, докази и њихова оцена, изјашњење оштећеног, олакшавајуће и отежавајуће околности)", type: "textarea" },
+      { key: "sentence", label: "Изрека: казна/мера или основ одлуке (тачка члана 422/423), урачунавање притвора, мере, имовинскоправни захтев, трошкови", type: "textarea" },
+      { key: "appeal_deadline", label: "Рок за жалбу", type: "select", options: APPEAL_DEADLINES },
+      { key: "appeal_court", label: "О жалби одлучује", type: "select", options: APPEAL_COURTS },
     ],
   },
 ];
@@ -123,7 +143,10 @@ function FormField({
 
   return (
     <label className="block">
-      <span className="mb-1 block text-sm font-medium">{field.label}</span>
+      <span className="mb-1 block text-sm font-medium">
+        {field.label}
+        {!field.optional && <span className="text-red-600"> *</span>}
+      </span>
       {field.type === "date" ? (
         <input
           type="date"
@@ -155,6 +178,10 @@ function FormField({
   );
 }
 
+// Which example verdicts go into the prompt: none, the static set in
+// ml/data/fewshot/, or ones retrieved by similarity (RAG).
+type ExampleMode = "none" | "fixed" | "rag";
+
 // Dev convenience: remembers the last-entered form values in this browser
 // (nothing is sent anywhere) so repeated manual retesting during
 // development doesn't mean retyping the whole form every time.
@@ -164,8 +191,10 @@ export default function Home() {
   const [input, setInput] = useState<VerdictInput>(EMPTY_INPUT);
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [model, setModel] = useState<string>("");
-  const [useRag, setUseRag] = useState(false);
+  const [exampleMode, setExampleMode] = useState<ExampleMode>("fixed");
   const [numExamples, setNumExamples] = useState(3);
+  // Size of the fixed few-shot set, as reported by the backend.
+  const [fixedCount, setFixedCount] = useState(0);
   const [verdictText, setVerdictText] = useState<string>("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -191,6 +220,9 @@ export default function Home() {
   }, [input]);
 
   useEffect(() => {
+    fetchFixedExampleCount()
+      .then(setFixedCount)
+      .catch(() => setFixedCount(0));
     fetchModels()
       .then((m) => {
         setModels(m);
@@ -208,11 +240,25 @@ export default function Home() {
     section.fields.some((field) => fieldError(field, input[field.key]) !== null)
   );
 
+  const missingFields = SECTIONS.flatMap((section) => section.fields).filter(
+    (field) => !field.optional && !input[field.key].trim()
+  );
+
+  // The fine-tuned model was trained without example verdicts in the prompt.
+  const isFineTuned = models.find((m) => m.key === model)?.provider === "local-mlx";
+  const activeMode: ExampleMode = isFineTuned ? "none" : exampleMode;
+
+  // Only RAG lets the number be chosen: the fixed set is always sent whole.
+  const exampleCount =
+    activeMode === "rag" ? numExamples : activeMode === "fixed" ? Math.min(fixedCount, 10) : 0;
+
   const handleGenerate = async () => {
     setLoading(true);
     setError(null);
+    // So an earlier result can't be mistaken for the new one.
+    setVerdictText("");
     try {
-      setVerdictText(await generateVerdict(input, model, useRag, numExamples));
+      setVerdictText(await generateVerdict(input, model, activeMode === "rag", exampleCount));
     } catch (e) {
       setError(e instanceof Error ? e.message : "Грешка при генерисању");
     } finally {
@@ -225,7 +271,7 @@ export default function Home() {
     try {
       await downloadPdf(input, verdictText);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Грешка при изради ПДФ-а");
+      setError(e instanceof Error ? e.message : "Грешка при изради PDF-а");
     }
   };
 
@@ -266,15 +312,21 @@ export default function Home() {
           </select>
         </label>
 
-        <label className="flex items-center gap-2 pb-2">
-          <input
-            type="checkbox"
-            checked={useRag}
-            onChange={(e) => setUseRag(e.target.checked)}
-          />
-          <span className="text-sm font-medium">
-            Користи RAG (примери по сличности уместо фиксног сета)
-          </span>
+        <label
+          className={`block ${isFineTuned ? "opacity-50" : ""}`}
+          title={isFineTuned ? "Фино подешени модел не користи примере пресуда" : undefined}
+        >
+          <span className="mb-1 block text-sm font-medium">Примери пресуда у промпту</span>
+          <select
+            className="rounded border border-gray-300 px-3 py-2"
+            disabled={isFineTuned}
+            value={activeMode}
+            onChange={(e) => setExampleMode(e.target.value as ExampleMode)}
+          >
+            <option value="none">Без примера</option>
+            <option value="fixed">Фиксни примери</option>
+            <option value="rag">RAG (примери по сличности)</option>
+          </select>
         </label>
 
         <label className="block">
@@ -283,9 +335,9 @@ export default function Home() {
             type="number"
             min={1}
             max={10}
-            disabled={!useRag}
+            disabled={activeMode !== "rag"}
             className="w-20 rounded border border-gray-300 px-3 py-2 disabled:opacity-50"
-            value={numExamples}
+            value={exampleCount}
             onChange={(e) => setNumExamples(Number(e.target.value))}
           />
         </label>
@@ -293,11 +345,17 @@ export default function Home() {
         <button
           className="rounded bg-blue-600 px-4 py-2 font-medium text-white disabled:opacity-50"
           onClick={handleGenerate}
-          disabled={loading || !model || hasErrors}
+          disabled={loading || !model || hasErrors || missingFields.length > 0}
         >
           {loading ? "Генерисање..." : "Генериши пресуду"}
         </button>
       </div>
+
+      {missingFields.length > 0 && (
+        <p className="mt-3 text-sm text-gray-600">
+          Попуните обавезна поља: {missingFields.map((field) => field.label).join("; ")}
+        </p>
+      )}
 
       {error && <p className="mt-4 text-red-600">{error}</p>}
 
@@ -317,7 +375,7 @@ export default function Home() {
           onClick={handleDownload}
           disabled={!verdictText}
         >
-          Преузми ПДФ
+          Преузми PDF
         </button>
       </section>
     </main>

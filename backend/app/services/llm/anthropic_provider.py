@@ -5,16 +5,14 @@ from .base import LLMProvider
 # Older models (e.g. Haiku 4.5) don't support adaptive thinking and
 # reject the parameter outright — only send it for models that do.
 _ADAPTIVE_THINKING_MODELS = {
-    "claude-opus-5",
-    "claude-opus-4-8",
-    "claude-sonnet-5",
+    "claude-opus-5-5",
 }
 
 
 class AnthropicProvider(LLMProvider):
     provider_name = "anthropic"
 
-    def __init__(self, model: str = "claude-opus-4-8"):
+    def __init__(self, model: str = "claude-opus-5-5"):
         self.model = model
         self.client = anthropic.Anthropic()  # reads ANTHROPIC_API_KEY from the environment
 

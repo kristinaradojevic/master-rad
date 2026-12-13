@@ -45,12 +45,14 @@ def main():
     run_dir.mkdir(parents=True)
 
     for i, case in enumerate(cases):
-        user_prompt = build_user_prompt(case)
         for model in models:
             key = model["key"]
+            provider = get_provider(key)
+            num_examples = 3 if getattr(provider, "uses_examples", True) else 0
+            user_prompt = build_user_prompt(case, num_examples=num_examples)
             print(f"case {i} / {key} ...", flush=True)
             start = time.time()
-            text = get_provider(key).generate(SYSTEM_PROMPT, user_prompt)
+            text = provider.generate_verdict(case, SYSTEM_PROMPT, user_prompt)
             elapsed = time.time() - start
             out = run_dir / f"case{i}_{key}.json"
             out.write_text(
@@ -58,6 +60,7 @@ def main():
                     {
                         "case": case.model_dump(),
                         "model": key,
+                        "num_examples": num_examples,
                         "elapsed_seconds": round(elapsed, 1),
                         "output": text,
                     },

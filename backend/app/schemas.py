@@ -6,20 +6,27 @@ as the requirements become clear; the prompt builder and the PDF
 template read from it.
 """
 
-from pydantic import BaseModel, Field
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class VerdictInput(BaseModel):
-    court_name: str = Field(..., description="Naziv suda, npr. 'Osnovni sud u Novom Sadu'")
-    case_number: str = Field(..., description="Broj predmeta, npr. 'K 45/2026'")
-    judge_name: str = Field(..., description="Ime i prezime sudije")
-    court_reporter_name: str = Field(..., description="Ime i prezime zapisničara")
-    verdict_date: str = Field(..., description="Datum donošenja presude")
-    defendant_name: str = Field(..., description="Ime i prezime okrivljenog")
+    # Every field except the defense attorney is mandatory and may not be
+    # blank: a model asked to write a verdict with data missing tends to
+    # invent it.
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    court_name: str = Field(..., min_length=1, description="Naziv suda, npr. 'Osnovni sud u Novom Sadu'")
+    case_number: str = Field(..., min_length=1, description="Broj predmeta, npr. 'K 45/2026'")
+    judge_name: str = Field(..., min_length=1, description="Ime i prezime sudije")
+    court_reporter_name: str = Field(..., min_length=1, description="Ime i prezime zapisničara")
+    verdict_date: str = Field(..., min_length=1, description="Datum donošenja presude")
+    defendant_name: str = Field(..., min_length=1, description="Ime i prezime okrivljenog")
     defendant_jmbg: str = Field(
         ..., pattern=r"^\d{13}$", description="JMBG okrivljenog (13 cifara)"
     )
-    defendant_residence: str = Field(..., description="Prebivalište okrivljenog")
+    defendant_residence: str = Field(..., min_length=1, description="Prebivalište okrivljenog")
     defense_attorney_name: str = Field(
         default="",
         description=(
@@ -28,22 +35,36 @@ class VerdictInput(BaseModel):
         ),
     )
     defendant_additional_info: str = Field(
-        default="",
+        ...,
+        min_length=1,
         description=(
             "Dodatni lični podaci o okrivljenom (npr. zanimanje, mesto rođenja, "
-            "porodično stanje, ranija osuđivanost) — po potrebi"
+            "porodično stanje, ranija osuđivanost)"
         ),
     )
     criminal_offense: str = Field(
-        ..., description="Krivično delo i zakonska kvalifikacija, npr. 'čl. 246a st. 1 KZ'"
+        ..., min_length=1, description="Krivično delo i zakonska kvalifikacija, npr. 'čl. 246a st. 1 KZ'"
     )
-    charge_description: str = Field(..., description="Činjenični opis dela iz optužnog akta")
-    established_facts: str = Field(..., description="Utvrđeno činjenično stanje i ocena dokaza")
+    charge_description: str = Field(..., min_length=1, description="Činjenični opis dela iz optužnog akta")
+    established_facts: str = Field(..., min_length=1, description="Utvrđeno činjenično stanje i ocena dokaza")
+    hearing_info: str = Field(
+        ...,
+        min_length=1,
+        description=(
+            "Glavni pretres i učesnici: datum, da li je bio javan, tužilac, ko je "
+            "bio prisutan, članovi veća i način glasanja"
+        ),
+    )
     decision_type: str = Field(
-        ..., description="Vrsta odluke: 'осуђујућа', 'ослобађајућа' ili 'одбијајућа'"
+        ..., min_length=1, description="Vrsta odluke: 'осуђујућа', 'ослобађајућа' ili 'одбијајућа'"
     )
     sentence: str = Field(
-        ..., description="Izrečena kazna/mera, ili obrazloženje oslobađanja/odbijanja"
+        ..., min_length=1, description="Izrečena kazna/mera, ili obrazloženje oslobađanja/odbijanja"
+    )
+    # Legal-remedy notice: chosen by the judge, never inferred by the app.
+    appeal_deadline: Literal["8", "15"] = Field(..., description="Rok za žalbu u danima")
+    appeal_court: Literal["Виши суд", "Апелациони суд"] = Field(
+        ..., description="Sud koji odlučuje o žalbi"
     )
 
 
@@ -58,7 +79,10 @@ class GenerateRequest(BaseModel):
         ),
     )
     num_examples: int = Field(
-        default=3, ge=1, le=10, description="How many few-shot verdict examples to include."
+        default=3,
+        ge=0,
+        le=10,
+        description="How many few-shot verdict examples to include; 0 means none.",
     )
 
 

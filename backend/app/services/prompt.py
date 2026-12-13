@@ -42,9 +42,8 @@ SYSTEM_PROMPT = """\
   доказе који нису наведени у достављеним подацима.
 - Не наводи чланове закона осим оних који су достављени и оних који
   неопходно следе из врсте одлуке.
-- Поука о правном леку: за пресуду основног суда рок за жалбу је 8 дана, а
-  жалба се подноси Вишем суду; за пресуду вишег суда рок је 15 дана, а жалба
-  се подноси Апелационом суду.
+- Поука о правном леку: наведи тачно онај рок за жалбу и онај суд који су
+  достављени у подацима.
 """
 
 # Shared between ml/preprocess/prepare_finetune_data.py (training) and
@@ -76,6 +75,11 @@ def _load_static_fewshot_examples(k: int) -> list[str]:
     return [f.read_text(encoding="utf-8") for f in files]
 
 
+def count_static_examples() -> int:
+    """How many verdicts the fixed few-shot set currently holds."""
+    return len(list(_FEWSHOT_DIR.glob("*.txt"))) if _FEWSHOT_DIR.exists() else 0
+
+
 def _format_serbian_date(value: str) -> str:
     """The frontend's date picker submits ISO 'YYYY-MM-DD'; verdicts are
     written in the Serbian 'DD.MM.GGGG.' style. Values not in ISO form
@@ -100,6 +104,13 @@ def build_user_prompt(
         if data.defense_attorney_name
         else "Бранилац: окривљени се брани сам — не наводи браниоца нити измишљај име адвоката.\n"
     )
+    # Always filled in the app; a few old verdicts in the fine-tuning data
+    # don't state one of them.
+    appeal_lines = ""
+    if data.appeal_deadline:
+        appeal_lines += f"Рок за жалбу: {data.appeal_deadline} дана\n"
+    if data.appeal_court:
+        appeal_lines += f"О жалби одлучује: {data.appeal_court}\n"
     examples = (
         rag.retrieve_similar(data, k=num_examples)
         if use_rag
@@ -133,6 +144,9 @@ def build_user_prompt(
 Пребивалиште: {data.defendant_residence}
 {defense_attorney_line}{additional_info_line}Кривично дело: {data.criminal_offense}
 
+Главни претрес и учесници:
+{data.hearing_info}
+
 Опис дела из оптужног акта:
 {data.charge_description}
 
@@ -143,4 +157,5 @@ def build_user_prompt(
 
 Казна/мера или образложење одлуке:
 {data.sentence}
-"""
+
+{appeal_lines}"""

@@ -51,7 +51,7 @@ python ml/finetune/train_lora.py
 # 7) Posluži fine-tuned model (ostavi da radi u svom terminalu)
 #    mlx_lm.server je unutar venv-a, ne globalno — koristi puni put ili
 #    aktiviraj venv (source backend/.venv/bin/activate) pre poziva
-backend/.venv/bin/mlx_lm.server --model ml/data/finetune/fused_model --port 8081 --max-tokens 8000
+backend/.venv/bin/mlx_lm.server --model mlx-community/gemma-3-12b-it-qat-4bit --port 8081 --max-tokens 8000 --prompt-cache-size 0
 #    zatim u backend/.env dodaj: LOCAL_MLX_BASE_URL=http://localhost:8081/v1
 #    i restartuj uvicorn (korak 3) da se model pojavi u /api/models
 ```
@@ -64,7 +64,7 @@ pokrenuti ova tri procesa, svaki u svom terminalu:
 
 ```bash
 # terminal 1 — lokalni MLX server (fine-tuned model)
-cd "master-rad" && backend/.venv/bin/mlx_lm.server --model ml/data/finetune/fused_model --port 8081 --max-tokens 8000
+cd "master-rad" && backend/.venv/bin/mlx_lm.server --model mlx-community/gemma-3-12b-it-qat-4bit --port 8081 --max-tokens 8000 --prompt-cache-size 0
 
 # terminal 2 — backend (LOCAL_MLX_BASE_URL mora već biti u backend/.env)
 cd "master-rad/backend" && source .venv/bin/activate && uvicorn app.main:app --reload
@@ -155,16 +155,25 @@ pip install -r ml/requirements.txt                  # mlx-lm, Apple Silicon only
 
 python ml/preprocess/extract_structured_fields.py    # LLM extracts VerdictInput fields per verdict
 python ml/preprocess/prepare_finetune_data.py        # builds train.jsonl / valid.jsonl
-python ml/finetune/train_lora.py                     # trains locally, then fuses the adapter
+python ml/finetune/train_lora.py                     # trains locally, saves a LoRA adapter
 ```
 
-The last step downloads the ~4-5GB base model on first run, trains for a
-while (minutes to a few hours depending on hyperparameters — see the
-comments at the top of `train_lora.py`), and prints the fused model's path.
-Serve it with:
+The last step downloads the ~8GB base model on first run, trains for a
+few hours (see the comments at the top of `train_lora.py`) and saves a LoRA
+adapter. The adapter is deliberately **not fused** into the model: fusing
+into the 4-bit weights rounds the LoRA changes away. The app names the
+adapter in each request, so start the server with just the base model. Two
+checkpoints of one training run are used: the reasoning is written by
+`ml/data/finetune/adapters_1000` (lowest validation loss; a copy of
+`adapters/0001000_adapters.safetensors` as `adapters.safetensors`, plus
+`adapter_config.json`), the introduction by `ml/data/finetune/adapters` (the
+final weights). Override with `LOCAL_MLX_ADAPTER` and
+`LOCAL_MLX_INTRO_ADAPTER` in `backend/.env`. Keep `--prompt-cache-size 0`:
+mlx_lm.server (0.31) crashes its generation thread, and hangs, when it
+receives exactly the same prompt twice with the prompt cache on:
 
 ```bash
-backend/.venv/bin/mlx_lm.server --model ml/data/finetune/fused_model --port 8081 --max-tokens 8000
+backend/.venv/bin/mlx_lm.server --model mlx-community/gemma-3-12b-it-qat-4bit --port 8081 --max-tokens 8000 --prompt-cache-size 0
 ```
 
 (leave this running in its own terminal), then add to `backend/.env`:

@@ -2,29 +2,63 @@
 <html lang="sr">
 <head>
   <meta charset="utf-8">
+  <title>{{ input.case_number }}</title>
   <style>
+    /* Measurements follow the real verdicts in the corpus. */
     @page {
       size: A4;
-      margin: 2.5cm 2cm;
-      @bottom-center { content: counter(page); font-size: 10pt; }
+      margin: 2.1cm 2.1cm 2cm 2.4cm;
+      @bottom-center {
+        content: counter(page);
+        font-family: "Times New Roman", "Liberation Serif", serif;
+        font-size: 11pt;
+      }
     }
     body {
       /* Serif font with full Serbian Latin/Cyrillic coverage */
       font-family: "Times New Roman", "Liberation Serif", serif;
       font-size: 12pt;
-      line-height: 1.5;
+      line-height: 1.17;
       color: #000;
+      margin: 0;
     }
-    .header { text-align: center; margin-bottom: 1.5em; }
-    .case-number { text-align: right; margin-bottom: 1em; }
-    .verdict-body { white-space: pre-wrap; text-align: justify; }
+    p { margin: 0; orphans: 2; widows: 2; }
+    .letterhead img { display: block; width: 1.86cm; height: 2.54cm; object-fit: contain; margin: 0 0 0.2cm 0.2cm; }
+    .letterhead { margin-bottom: 1.4em; }
+    .heading { text-align: center; margin: 1.6em 0; break-after: avoid; white-space: pre-wrap; }
+    .bold { font-weight: bold; }
+    .paragraph { text-align: justify; text-indent: 1.2cm; margin-bottom: 0.6em; }
+    .what { font-weight: bold; font-style: italic; margin-bottom: 0; }
+    .strong { font-weight: bold; margin-top: 1.2em; }
+    .signature { width: 100%; table-layout: fixed; border-collapse: collapse; margin-top: 2.4em; break-inside: avoid; }
+    .signature td { width: 50%; padding: 0; vertical-align: top; text-align: center; }
+    .remedy { width: 7.5cm; margin-top: 2em; break-inside: avoid; }
+    .remedy p { text-align: justify; }
   </style>
 </head>
 <body>
-  <div class="case-number">{{ input.case_number }}</div>
-  <div class="header">
-    <strong>{{ input.court_name }}</strong>
+  <div class="letterhead">
+    <img src="grb.png" alt="Грб Републике Србије">
+    {% for line in letterhead %}<p>{{ line }}</p>
+    {% endfor %}
   </div>
-  <div class="verdict-body">{{ verdict_text }}</div>
+
+  {% for block in blocks %}
+    {% if block.type == "heading" %}
+      <p class="heading{% if block.bold %} bold{% endif %}">{{ block.text }}</p>
+    {% elif block.type == "signature" %}
+      <table class="signature">
+        {% for left, right in block.rows %}<tr><td>{{ left }}</td><td>{{ right }}</td></tr>
+        {% endfor %}
+      </table>
+    {% elif block.type == "remedy" %}
+      <div class="remedy">
+        <p class="bold">{{ block.title }}</p>
+        <p>{{ block.text }}</p>
+      </div>
+    {% else %}
+      <p class="paragraph {{ block.style or '' }}">{{ block.text }}</p>
+    {% endif %}
+  {% endfor %}
 </body>
 </html>

@@ -38,6 +38,7 @@ ml/data/embeddings.json
 ml/data/split.json
 ml/data/defendant_counts.json
 ml/data/structured/*
+ml/data/structured_rich/
 ml/data/finetune/*
 ml/data/finetune_*/
 *.safetensors

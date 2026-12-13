@@ -1,40 +1,23 @@
 """Provider for the locally fine-tuned model served by `mlx_lm.server`
 (see ml/finetune/train_lora.py and the README's Fine-tuning section).
 
-Why this isn't just OpenAIProvider with a different base_url: training
-data (ml/preprocess/prepare_finetune_data.py) splits long verdicts into
-several chunked examples, because full verdicts (median ~8800 tokens) don't
-fit this machine's training memory limit (max_seq_length=4096). Each chunk
-is still tokenized as a *complete* assistant turn — every chat-format
-training example ends with the model's end-of-turn token, chunk 1 included.
-That risks teaching the model to treat ~3000 tokens as a finished response,
-well before a real verdict is actually done, if it's only ever called the
-same way chunk-1 examples were (plain facts, no more).
-
-So this provider mirrors the training-time continuation format instead: if
-a response looks incomplete, it's extended with another call using the
-exact "already written: <tail>, continue" prompt (CONTINUATION_TEMPLATE in
-services/prompt.py) that the chunked training data also uses for every
-chunk after the first — so the conditioning the model sees at generation
-time matches what it was actually trained on.
-
-"Looks incomplete" is a heuristic (see _looks_complete below), not a
-guarantee — it's cheap to get wrong on an unusual verdict structure.
+Unlike the API providers this one doesn't ask for a whole verdict in one
+call. The parts with a legally fixed form are assembled from the judge's
+input (services/verdict_template.py) and the model is asked to continue that
+text twice: for the introduction and for the reasoning. Results from this
+provider are therefore "fine-tuned model + template", not raw model output.
 """
 
-import tiktoken
+import re
+from pathlib import Path
+
 from openai import OpenAI
 
 from .base import LLMProvider
+from .. import verdict_template
 from ..prompt import CONTINUATION_TEMPLATE
+from ...schemas import VerdictInput
 
-_ENCODING = tiktoken.get_encoding("o200k_base")
-# Mirrors prepare_finetune_data.py's CONTEXT_OVERLAP_TOKENS / HARD_CAP_TOKENS
-# — kept close to training-time chunk sizes so continuations stay in the
-# same regime the model was fine-tuned on.
-_TAIL_TOKENS = 500
-_MAX_TOKENS_PER_CALL = 3200
-_MAX_ROUNDS = 6
 # mlx_lm.server defaults to greedy decoding (temperature=0.0) with no
 # repetition penalty. On this model (LoRA on ~91 highly formulaic real
 # verdicts) that combination reliably collapses into repeating a short
@@ -61,62 +44,126 @@ _TOP_P = 0.9
 _REPETITION_PENALTY = 1.1
 _REPETITION_CONTEXT_SIZE = 64
 
-# A real verdict always ends with this mandatory closing section (see
-# SYSTEM_PROMPT's required structure) — its presence is a much more
-# reliable "is this verdict actually done" signal than trusting the model's
-# own end-of-turn token, which chunked training data undermines (see
-# module docstring). Checked across both scripts verdicts in this corpus
-# are written in (Cyrillic and Latin).
-_CLOSING_MARKERS = ("pravnom leku", "pravni lek", "правном леку", "правни лек")
-
-
-def _looks_complete(text: str) -> bool:
-    lowered = text.lower()
-    return any(marker in lowered for marker in _CLOSING_MARKERS)
-
-
-def _tail(text: str, max_tokens: int) -> str:
-    tokens = _ENCODING.encode(text)
-    return _ENCODING.decode(tokens[-max_tokens:])
+# The reasoning ends where the model starts on a part the template provides.
+_REASONING_STOPS = [
+    "Записничар", "ЗАПИСНИЧАР", "ПОУКА", "Поука о", "Против ове пресуде",
+    "О б р а з л о ж е њ е", "<end_of_turn>",
+]
+# A signature line of the source verdicts ("Судија:", "С У Д И Ј А", "Зто:").
+# Many training targets ended with these, so the model writes them; the real
+# signature block comes from the template.
+_SIGNATURE_LINE = re.compile(
+    r"\n[ \t]*(С ?У ?Д ?И ?Ј ?А|Судија|Зто|ЗТО|За тачност)[^\n]{0,60}(?=\n|$)"
+)
+_REASONING_TOKENS_PER_CALL = 1000
+# Real reasoning runs ~8000 tokens; training chunks were 700-1200 tokens.
+_REASONING_ROUNDS = 8
+# ~500 tokens, the overlap used for the continuation training examples.
+_CONTEXT_TAIL_CHARS = 1500
 
 
 class LocalMLXProvider(LLMProvider):
     provider_name = "local-mlx"
+    # Trained on prompts without any example verdicts (see
+    # prepare_finetune_data.py), at most 4096 tokens long — so neither the
+    # static few-shot set nor RAG examples may be added for this model.
+    uses_examples = False
 
-    def __init__(self, model: str, base_url: str):
+    def __init__(self, model: str, base_url: str, adapter_path: str, intro_adapter_path: str):
+        """adapter_path writes the reasoning, intro_adapter_path the
+        introduction: two checkpoints of the same training run. The later one
+        wrote better-formed introductions, the one with the lowest validation
+        loss better reasoning."""
+        # A wrong path must fail loudly, not fall back to the base model.
+        for path in (adapter_path, intro_adapter_path):
+            if not (Path(path) / "adapters.safetensors").exists():
+                raise FileNotFoundError(f"No LoRA adapter in {path}")
         self.model = model
+        self.adapter_path = adapter_path
+        self.intro_adapter_path = intro_adapter_path
         self.client = OpenAI(base_url=base_url, api_key="not-needed")
 
-    def generate(self, system_prompt: str, user_prompt: str) -> str:
-        full_text = ""
-        for _ in range(_MAX_ROUNDS):
-            prompt = (
-                user_prompt
-                if not full_text
-                else user_prompt + CONTINUATION_TEMPLATE.format(tail=_tail(full_text, _TAIL_TOKENS))
+    def generate_verdict(
+        self, data: VerdictInput, system_prompt: str, user_prompt: str
+    ) -> str:
+        """Fixed-form parts come from verdict_template; the model writes the
+        introduction paragraph and the reasoning. Both calls use the same
+        prompt shape as the training examples (prepare_finetune_data.py):
+        the model's turn starts with the template letterhead (introduction)
+        or with the reasoning heading; longer reasoning is continued in new
+        calls that carry the tail of the text so far, as CONTINUATION_TEMPLATE."""
+        head = verdict_template.letterhead(data)
+
+        introduction, finish = self._complete(
+            self._prompt(system_prompt, user_prompt) + head,
+            ["П Р Е С У Д", "ПРЕСУД", "<end_of_turn>"], 600,
+            adapter=self.intro_adapter_path,
+        )
+        # Ran on without reaching the operative part, or produced next to nothing.
+        if finish == "length" or len(introduction) < 80:
+            introduction = verdict_template.default_introduction(data)
+
+        text = (
+            head + introduction + "\n\n" + verdict_template.operative_part(data)
+            + "\n\n" + verdict_template.REASONING_HEADING + "\n\n"
+        )
+        heading = verdict_template.REASONING_HEADING + "\n\n"
+        reasoning = ""
+        finish = "length"
+        for round_no in range(_REASONING_ROUNDS):
+            if round_no == 0:
+                prompt = self._prompt(system_prompt, user_prompt) + heading
+            else:
+                tail = (heading + reasoning)[-_CONTEXT_TAIL_CHARS:]
+                prompt = self._prompt(
+                    system_prompt, user_prompt + CONTINUATION_TEMPLATE.format(tail=tail)
+                )
+            piece, finish = self._complete(
+                prompt, _REASONING_STOPS, _REASONING_TOKENS_PER_CALL,
+                adapter=self.adapter_path, strip=False,
             )
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": prompt},
-                ],
-                max_tokens=_MAX_TOKENS_PER_CALL,
-                temperature=_TEMPERATURE,
-                top_p=_TOP_P,
-                extra_body={
-                    "repetition_penalty": _REPETITION_PENALTY,
-                    "repetition_context_size": _REPETITION_CONTEXT_SIZE,
-                },
-            )
-            choice = response.choices[0]
-            full_text += choice.message.content or ""
-            # Check content first, regardless of finish_reason: a response
-            # that already contains the closing section is done even if it
-            # happened to also hit the token cap right around there. Only
-            # keep going when it doesn't look done AND got cut by length —
-            # a natural stop (finish_reason != "length") without the
-            # closing section is unusual but trusted over looping forever.
-            if _looks_complete(full_text) or choice.finish_reason != "length":
+            reasoning += piece
+            if finish != "length":
                 break
-        return full_text
+        signature = _SIGNATURE_LINE.search(reasoning)
+        if signature:
+            reasoning, finish = reasoning[: signature.start()], "stop"
+        reasoning = reasoning.strip()
+        if finish == "length":
+            # Never end the reasoning mid-sentence without saying so.
+            reasoning += " [НЕДОВРШЕНО ОБРАЗЛОЖЕЊЕ]"
+        return text + reasoning + "\n\n" + verdict_template.closing(data)
+
+    @staticmethod
+    def _prompt(system_prompt: str, user_prompt: str) -> str:
+        """Gemma's chat format, up to the start of the model's turn."""
+        return (
+            f"<start_of_turn>user\n{system_prompt.strip()}\n\n{user_prompt.strip()}"
+            "<end_of_turn>\n<start_of_turn>model\n"
+        )
+
+    def _complete(
+        self, prompt: str, stop: list[str], max_tokens: int, adapter: str, strip: bool = True
+    ) -> tuple[str, str]:
+        response = self.client.completions.create(
+            model=self.model,
+            prompt=prompt,
+            max_tokens=max_tokens,
+            temperature=_TEMPERATURE,
+            top_p=_TOP_P,
+            stop=stop,
+            extra_body={
+                "adapters": adapter,
+                "repetition_penalty": _REPETITION_PENALTY,
+                "repetition_context_size": _REPETITION_CONTEXT_SIZE,
+            },
+        )
+        choice = response.choices[0]
+        text = (choice.text or "").replace("<bos>", "")
+        # Depending on the server version the stop string may be included.
+        for marker in stop:
+            text = text.split(marker)[0]
+        return (text.strip() if strip else text), choice.finish_reason
+
+    def generate(self, system_prompt: str, user_prompt: str) -> str:
+        raise NotImplementedError("Use generate_verdict: this model needs the case data.")

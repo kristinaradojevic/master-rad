@@ -16,6 +16,9 @@ export interface VerdictInput {
   established_facts: string;
   decision_type: string;
   sentence: string;
+  hearing_info: string;
+  appeal_deadline: string;
+  appeal_court: string;
 }
 
 export interface ModelInfo {
@@ -28,6 +31,12 @@ export async function fetchModels(): Promise<ModelInfo[]> {
   const res = await fetch(`${API_BASE}/api/models`);
   if (!res.ok) throw new Error("Failed to load models");
   return res.json();
+}
+
+export async function fetchFixedExampleCount(): Promise<number> {
+  const res = await fetch(`${API_BASE}/api/fixed-examples`);
+  if (!res.ok) throw new Error("Failed to load the fixed example count");
+  return (await res.json()).count;
 }
 
 export async function generateVerdict(

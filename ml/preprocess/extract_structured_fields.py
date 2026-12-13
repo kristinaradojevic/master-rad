@@ -1,17 +1,21 @@
-"""Reverse-extract structured VerdictInput-like fields from real verdict
-texts, for the fine-tuning set only (see split_corpus.py).
+"""Reverse-extract the form fields a judge would have filled in, from real
+verdict texts, for the fine-tuning set only (see split_corpus.py).
 
-Real verdicts exist only as full text (ml/data/extracted/*.txt) — there's no
-record of the structured facts a judge would have typed into the form. To
-build (input -> full verdict) training pairs for fine-tuning, an LLM reads
-each verdict and extracts the fields back out. This introduces some
-extraction noise, but is the only way to get pairs at all without manually
-re-keying ~90 verdicts.
+Real verdicts exist only as full text (ml/data/extracted/*.txt). To build
+(input -> verdict) training pairs, an LLM reads each verdict and extracts
+the input back out. The narrative fields (indictment, hearing, defence,
+evidence, assessment, circumstances, costs) are written to hold everything
+the verdict's reasoning relies on, in the same shape as
+ml/evaluation/test_cases.json: the model must not be trained to write
+reasoning whose facts are missing from its input, or it learns to invent
+them.
 
-Requires ml/data/split.json (run split_corpus.py first). Writes one JSON
-file per verdict to ml/data/structured/, skipping files already extracted
-so a failed or interrupted run can be resumed cheaply — pass --force to
-redo everything.
+Verdicts that are not judgments (rulings, orders) are skipped. Each result
+is checked for dates and article numbers that don't occur in the source
+text; these are printed for inspection.
+
+Requires ml/data/split.json. Writes one JSON file per verdict to
+ml/data/structured/, skipping existing files (--force redoes them).
 
 Usage:
     python ml/preprocess/extract_structured_fields.py [--force]
@@ -20,6 +24,7 @@ Usage:
 import json
 import re
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -31,7 +36,10 @@ load_dotenv(REPO_ROOT / "backend" / ".env")
 EXTRACTED_DIR = REPO_ROOT / "ml" / "data" / "extracted"
 STRUCTURED_DIR = REPO_ROOT / "ml" / "data" / "structured"
 SPLIT_FILE = REPO_ROOT / "ml" / "data" / "split.json"
-EXTRACTION_MODEL = "gpt-4o-mini"
+EXTRACTION_MODEL = "gpt-6.1-terra"
+# The prompt has to leave room for the target text inside the 4096-token
+# training limit (see prepare_finetune_data.py), so this can't grow.
+MAX_FACTS_CHARS = 1800
 
 EXTRACTION_SYSTEM_PROMPT = """\
 Iz teksta srpske krivične presude izvuci tražena polja u JSON formatu.
@@ -48,7 +56,37 @@ latinicu (npr. "Светлана Томић-Јокић", ne "Svetlana Tomić-Jok
 Sva lična imena (sudija, zapisničar, okrivljeni, branilac) upiši u
 NOMINATIVU (osnovni oblik imena i prezimena), bez obzira na gramatički
 padež u kom se ime pojavljuje u rečenici — npr. ako tekst kaže "sa
-zapisničarom Stanom Medić", upiši "Stana Medić", ne "Stanom Medić"."""
+zapisničarom Stanom Medić", upiši "Stana Medić", ne "Stanom Medić".
+
+Narativna polja (charge_description, established_facts, sentence) pišu se
+ćirilicom i sadrže sve što obrazloženje presude koristi, ništa više:
+
+hearing_info: datum(i) glavnog pretresa; da li je pretres bio javan; ime i
+funkcija tužioca; ko je bio prisutan (okrivljeni, branilac, oštećeni,
+punomoćnik); članovi veća i da li je odluka doneta jednoglasno; datum
+objavljivanja ako se razlikuje od datuma donošenja. Samo ono što presuda
+izričito navodi — za ono što ne piše (npr. javnost) ne piši ništa, ni da nije
+navedeno. Imena u nominativu.
+
+appeal_deadline i appeal_court: rok za žalbu u danima i sud koji o žalbi
+odlučuje, tačno kako piše u pouci o pravnom leku, čak i ako deluje pogrešno.
+Prazan string ako presuda to ne navodi.
+
+charge_description: jedna do tri rečenice u obliku "Optužnim predlogom (ili
+optužnicom) [tužilaštvo] [broj] od [datum] okrivljenom se stavlja na teret da
+je [datum, vreme, mesto i način izvršenja]." — na ćirilici. Ako je akt
+izmenjen na pretresu, navedi kada.
+
+established_facts: sažet ali potpun pregled svega na šta se obrazloženje
+poziva, ovim redom: stav tužioca; odbrana okrivljenog; izjašnjenje
+oštećenog, uključujući o preuzimanju gonjenja; izvedeni dokazi i šta svaki pokazuje (imena svedoka i veštaka);
+ocena dokaza i utvrđene činjenice; članovi zakona na koje se sud poziva i
+zašto; olakšavajuće i otežavajuće okolnosti. Najviše 1800 znakova.
+
+sentence: cela odluka iz izreke: kazna ili mera (ili od čega se oslobađa i
+zašto, odnosno zašto se optužba odbija), sa članom i tačkom zakona ako su
+navedeni, uračunavanje pritvora, mere bezbednosti, oduzimanje imovinske
+koristi, imovinskopravni zahtev i troškovi postupka sa iznosima."""
 
 VERDICT_INPUT_SCHEMA = {
     "type": "object",
@@ -103,19 +141,25 @@ VERDICT_INPUT_SCHEMA = {
         },
         "charge_description": {
             "type": "string",
-            "description": "Činjenični opis dela iz optužnog akta, kako je naveden u presudi",
+            "description": "Opis optužbe: tužilaštvo, broj i datum akta, činjenični opis dela",
         },
         "established_facts": {
             "type": "string",
-            "description": "Utvrđeno činjenično stanje i ocena dokaza iz obrazloženja presude",
+            "description": "Sve na šta se obrazloženje poziva: pretres, odbrana, dokazi, ocena, članovi, okolnosti",
         },
+        "hearing_info": {
+            "type": "string",
+            "description": "Glavni pretres i učesnici: datum, javnost, tužilac, prisutni, veće",
+        },
+        "appeal_deadline": {"type": "string", "enum": ["8", "15", ""]},
+        "appeal_court": {"type": "string", "enum": ["Виши суд", "Апелациони суд", ""]},
         "decision_type": {
             "type": "string",
             "enum": ["осуђујућа", "ослобађајућа", "одбијајућа"],
         },
         "sentence": {
             "type": "string",
-            "description": "Izrečena kazna/mera, ili obrazloženje oslobađanja/odbijanja",
+            "description": "Cela odluka iz izreke: kazna/mera ili razlog oslobađanja/odbijanja, imovinskopravni zahtev, troškovi",
         },
     },
     "required": [
@@ -134,6 +178,9 @@ VERDICT_INPUT_SCHEMA = {
         "established_facts",
         "decision_type",
         "sentence",
+        "hearing_info",
+        "appeal_deadline",
+        "appeal_court",
     ],
     "additionalProperties": False,
 }
@@ -211,6 +258,25 @@ def _extract_one(client: OpenAI, text: str) -> dict:
     return json.loads(response.choices[0].message.content)
 
 
+def _is_judgment(text: str) -> bool:
+    """False for rulings and orders: only a judgment pronounces "П Р Е С У Д У"
+    (the same test prepare_finetune_data.py applies)."""
+    return re.search(r"П\s*Р\s*Е\s*С\s*У\s*Д\s*У", text) is not None
+
+
+def _unsupported(value: str, source: str) -> list[str]:
+    """Dates and cited article numbers in `value` that the source lacks."""
+    flat = re.sub(r"\s+", "", source)
+    found = []
+    for day, month, year in re.findall(r"\b(\d{1,2})\.\s?(\d{1,2})\.\s?(\d{4})", value):
+        if not re.search(rf"0?{int(day)}\.0?{int(month)}\.{year}", flat) and year not in flat:
+            found.append(f"{day}.{month}.{year}")
+    for article in re.findall(r"(?:чл\.|члана?|чланом)\s*(\d+[а-я]?)", value):
+        if not re.search(rf"(?<!\d){article}(?!\d)", source):
+            found.append(f"чл. {article}")
+    return found
+
+
 def main():
     force = "--force" in sys.argv
 
@@ -222,15 +288,21 @@ def main():
     STRUCTURED_DIR.mkdir(parents=True, exist_ok=True)
     client = OpenAI()  # reads OPENAI_API_KEY from the environment
     failed = []
+    not_judgments = []
+    todo = []
     skipped = 0
-
     for name in finetune_files:
-        out_path = STRUCTURED_DIR / (Path(name).stem + ".json")
-        if out_path.exists() and not force:
+        if (STRUCTURED_DIR / (Path(name).stem + ".json")).exists() and not force:
             skipped += 1
-            continue
+        else:
+            todo.append(name)
+
+    def process(name: str) -> tuple[str, str, str]:
+        out_path = STRUCTURED_DIR / (Path(name).stem + ".json")
         try:
             text = (EXTRACTED_DIR / name).read_text(encoding="utf-8")
+            if not _is_judgment(text):
+                return name, "not_judgment", "NOT A JUDGMENT, skipped"
             fields = _extract_one(client, text)
             for key in _HOMOGLYPH_FIELDS:
                 fields[key] = _fix_homoglyphs(fields[key])
@@ -238,12 +310,29 @@ def main():
             if from_filename:
                 fields["case_number"] = from_filename
             out_path.write_text(json.dumps(fields, ensure_ascii=False, indent=2), encoding="utf-8")
-            print(f"{name} -> {out_path.name}")
+            odd = _unsupported(
+                " ".join(
+                    fields[k]
+                    for k in ("hearing_info", "charge_description", "established_facts", "sentence")
+                ),
+                text,
+            )
+            note = f" | not found in source: {', '.join(odd)}" if odd else ""
+            return name, "ok", f"facts {len(fields['established_facts'])} chars{note}"
         except Exception as e:
-            print(f"FAILED: {name} ({e})")
-            failed.append(name)
+            return name, "failed", f"FAILED ({e})"
 
-    print(f"\n{len(finetune_files) - len(failed) - skipped} extracted, {skipped} skipped (already done)")
+    # One call takes ~25 s; a few in parallel.
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for name, status, message in pool.map(process, todo):
+            print(f"{name[:60]}: {message}", flush=True)
+            if status == "failed":
+                failed.append(name)
+            elif status == "not_judgment":
+                not_judgments.append(name)
+
+    done = len(finetune_files) - len(failed) - skipped - len(not_judgments)
+    print(f"\n{done} extracted, {skipped} skipped (already done), {len(not_judgments)} not judgments")
     if failed:
         print(f"{len(failed)} file(s) failed to extract:")
         for name in failed:

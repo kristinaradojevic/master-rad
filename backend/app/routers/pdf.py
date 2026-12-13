@@ -1,3 +1,5 @@
+from urllib.parse import quote
+
 from fastapi import APIRouter, Response
 
 from ..schemas import PdfRequest
@@ -13,5 +15,12 @@ def download_pdf(request: PdfRequest):
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        # HTTP headers are Latin-1 only and case numbers are Cyrillic ("К 45"),
+        # so the real name goes in the UTF-8 form, with a plain fallback.
+        headers={
+            "Content-Disposition": (
+                'attachment; filename="presuda.pdf"; '
+                f"filename*=UTF-8''{quote(filename)}"
+            )
+        },
     )
